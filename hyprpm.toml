@@ -1,0 +1,10 @@
+[repository]
+name = "hyprspaces"
+authors = ["khasinski"]
+commit_pins = []
+
+[hyprspaces]
+description = "Mission Control-style overview of spaces and windows"
+authors = ["khasinski"]
+output = "hyprspaces.so"
+build = ["make all"]
