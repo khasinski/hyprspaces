@@ -1,7 +1,9 @@
 [repository]
 name = "hyprspaces"
 authors = ["khasinski"]
-commit_pins = []
+commit_pins = [
+    ["efb50993780079460b0cbed1363e2166a2de1d9f", "e3fc320a6604e0573ac1ea2a76e8c935aca62264"], # 0.56.2
+]
 
 [hyprspaces]
 description = "Mission Control-style overview of spaces and windows"
