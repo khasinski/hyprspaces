@@ -161,6 +161,7 @@ struct SState {
     CBox                                    addBox;
     bool                                    hoverAdd = false, pressAdd = false;
     int                                     hoverClose = -1, pressClose = -1, closeFor = -1;
+    bool                                    closeHeld = false; // after a close, until the pointer moves
     bool                                    spaceDragging = false;
     int                                     dropIndex = -1;
     Vector2D                                grabOffset;
@@ -327,6 +328,9 @@ void layoutSpaces() {
         total = avail;
     }
     const double x0 = (MW - total) / 2;
+    // indices into the bar must keep naming the same spaces
+    auto refAt = [](int i) { return i >= 0 && i < sc<int>(S.spaces.size()) ? S.spaces[i].ws : PHLWORKSPACEREF{}; };
+    const auto pressRef = refAt(S.pressSpace), closeRef = refAt(S.pressClose), hoverCloseRef = refAt(S.closeFor);
     std::vector<SSpace> next;
     int index = 0;
     for (const auto& ws : list) {
@@ -345,6 +349,25 @@ void layoutSpaces() {
         ++index;
     }
     S.spaces   = std::move(next);
+    auto indexOf = [](const PHLWORKSPACEREF& ref) {
+        const auto ws = ref.lock();
+        for (size_t i = 0; ws && i < S.spaces.size(); ++i)
+            if (S.spaces[i].ws.lock() == ws)
+                return sc<int>(i);
+        return -1;
+    };
+    if (S.pressSpace >= 0) {
+        S.pressSpace = indexOf(pressRef);
+        if (S.pressSpace < 0) {
+            S.spaceDragging = false;
+            S.pressed       = false;
+        }
+    }
+    if (S.pressClose >= 0)
+        S.pressClose = indexOf(closeRef);
+    S.closeFor   = indexOf(hoverCloseRef);
+    S.hoverSpace = S.hoverClose = -1;
+    S.dropIndex  = std::clamp(S.dropIndex, -1, sc<int>(S.spaces.size()) - 1);
     S.addBox   = {MW - BAR_GAP - addW, BAR_TOP, addW, th};
     S.barBottom = BAR_TOP + th + BAR_LABEL_SPACE;
 }
@@ -744,10 +767,12 @@ void render(const PHLMONITOR& m) {
             drawSpace(i);
 
     // close button of the hovered space
-    if (S.closeFor >= 0 && S.closeFor < sc<int>(S.spaces.size()) && !S.dragging && !S.spaceDragging && e > 0.98 && closable(S.closeFor)) {
+    if (S.closeFor >= 0 && S.closeFor < sc<int>(S.spaces.size()) && !S.dragging && !S.spaceDragging && !S.closeHeld && e > 0.98 && closable(S.closeFor)) {
         const auto c   = closeCenter(S.closeFor, e);
         const bool hot = S.hoverClose == S.closeFor;
-        addRect(toPx(CBox{c.x - CLOSE_RADIUS, c.y - CLOSE_RADIUS, 2 * CLOSE_RADIUS, 2 * CLOSE_RADIUS}, sc_), hot ? CHyprColor(0.85, 0.25, 0.25, 0.95) : CHyprColor(0.18, 0.18, 0.2, 0.92),
+        const double ring = CLOSE_RADIUS + 1.5;
+        addRect(toPx(CBox{c.x - ring, c.y - ring, 2 * ring, 2 * ring}, sc_), CHyprColor(1, 1, 1, 0.55), sc<int>(ring * sc_));
+        addRect(toPx(CBox{c.x - CLOSE_RADIUS, c.y - CLOSE_RADIUS, 2 * CLOSE_RADIUS, 2 * CLOSE_RADIUS}, sc_), hot ? CHyprColor(0.85, 0.25, 0.25, 1) : CHyprColor(0.2, 0.2, 0.23, 1),
                 sc<int>(CLOSE_RADIUS * sc_));
         if (const auto tex = textTexture("\u2715", 11, m)) {
             CBox tb{c.x * sc_ - tex->m_size.x / 2, c.y * sc_ - tex->m_size.y / 2, tex->m_size.x, tex->m_size.y};
@@ -1158,6 +1183,11 @@ void closeSpace(int index) {
         return;
     if (const auto fs = fullscreenWindowOf(ws)) {
         Fullscreen::controller()->setFullscreenMode(fs, Fullscreen::FSMODE_NONE, Fullscreen::FSMODE_NONE);
+        // the app returns to an ordinary desktop; don't return to its old space
+        const auto shown = S.target.lock();
+        for (auto* ref : {&S.origin, &S.returnTo, &S.endpoint})
+            if (ref->lock() == ws && shown && shown != ws)
+                *ref = shown;
         damage();
         return;
     }
@@ -1204,15 +1234,13 @@ void applyKeep() {
     if (g_keepDone)
         return;
     const auto& monitors = State::monitorState()->monitors();
-    if (monitors.empty())
-        return;
-    g_keepDone = true;
     PHLMONITOR first;
     for (const auto& m : monitors)
-        if (m && m->m_enabled && (!first || m->m_id < first->m_id))
+        if (m && m->m_enabled && !m->m_isUnsafeFallback && (!first || m->m_id < first->m_id))
             first = m;
     if (!first)
         return;
+    g_keepDone = true;
     for (WORKSPACEID id = 1; id <= g_keepInitial; ++id)
         if (!idTaken(id))
             keep(State::workspaceState()->create(id, first->m_id));
@@ -1239,7 +1267,7 @@ void hitTest() {
         if (!(S.spaceDragging && sc<int>(i) == S.pressSpace) && contains(spaceBoxShown(i, S.p), c))
             S.hoverSpace = i;
     // the close button pokes out of its thumbnail's corner
-    if (S.closeFor >= 0 && S.closeFor < sc<int>(S.spaces.size()) && !S.spaceDragging && closable(S.closeFor)) {
+    if (S.closeFor >= 0 && S.closeFor < sc<int>(S.spaces.size()) && !S.spaceDragging && !S.closeHeld && closable(S.closeFor)) {
         const auto d = c - closeCenter(S.closeFor, S.p);
         if (std::hypot(d.x, d.y) <= CLOSE_RADIUS + 3) {
             S.hoverClose = S.closeFor;
@@ -1299,6 +1327,7 @@ void onMouseMove(Event::SCallbackInfo& info) {
     if (!S.active)
         return;
     info.cancelled = true;
+    S.closeHeld    = false;
     if (S.pressed && !S.dragging && !S.spaceDragging) {
         const auto d = cursorLocal() - S.pressPos;
         if (std::hypot(d.x, d.y) > 8) {
@@ -1355,8 +1384,11 @@ void onMouseButton(const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) 
         return;
     }
     if (S.pressClose >= 0) {
-        if (S.pressClose == S.hoverClose)
+        if (S.pressClose == S.hoverClose) {
             closeSpace(S.pressClose);
+            // the next space slides under the pointer: no instant second close
+            S.closeHeld = true;
+        }
         hitTest();
         damage();
         return;
@@ -1657,6 +1689,29 @@ int luaTest(lua_State* L) {
     else if (op == "close") closeSpace(a);
     else if (op == "reorder") reorderSpace(a, b);
     else if (op == "drag") { S.pressSpace = a; S.spaceDragging = true; S.dropIndex = b; S.grabOffset = {20, 20}; }
+    else if (op == "move") { Event::SCallbackInfo info; onMouseMove(info); }
+    else if (op == "down" || op == "up") {
+        IPointer::SButtonEvent e;
+        e.button = BTN_LEFT;
+        e.state  = op == "down" ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED;
+        Event::SCallbackInfo info;
+        onMouseButton(e, info);
+    }
+    else if (op == "key") { IKeyboard::SKeyEvent e; e.keycode = a; e.state = WL_KEYBOARD_KEY_STATE_PRESSED; Event::SCallbackInfo info; onKey(e, info); e.state = WL_KEYBOARD_KEY_STATE_RELEASED; onKey(e, info); }
+    else if (op == "state") {
+        lua_pushstring(L, std::format("active={} p={:.2f} target={} spaces={} hoverSpace={} hoverClose={} hoverAdd={} drag={} sdrag={} drop={}", S.active, S.p,
+            S.target.lock() ? S.target.lock()->m_id : -1, S.spaces.size(), S.hoverSpace, S.hoverClose, S.hoverAdd, S.dragging, S.spaceDragging, S.dropIndex).c_str());
+        std::string boxes;
+        for (auto& sp : S.spaces) boxes += std::format(" [{:.0f}/{:.0f},{:.0f} {:.0f}x{:.0f}]", sp.x, sp.box.x, sp.box.y, sp.box.w, sp.box.h);
+        const auto c = cursorLocal();
+        boxes += std::format(" keepDone={} keepN={} kept={} mons=", g_keepDone, g_keepInitial, g_kept.size());
+        for (const auto& mm : State::monitorState()->monitors()) boxes += std::format("{}(id{} en{} fb{}) ", mm->m_name, mm->m_id, mm->m_enabled, mm->m_isUnsafeFallback);
+        boxes += std::format(" add[{:.0f},{:.0f} {:.0f}x{:.0f}] cursor={:.0f},{:.0f}", S.addBox.x, S.addBox.y, S.addBox.w, S.addBox.h, c.x, c.y);
+        lua_pop(L, 1);
+        lua_pushstring(L, (std::format("active={} p={:.2f} target={} spaces={} hoverSpace={} hoverClose={} hoverAdd={} drag={} sdrag={} drop={}", S.active, S.p,
+            S.target.lock() ? S.target.lock()->m_id : -1, S.spaces.size(), S.hoverSpace, S.hoverClose, S.hoverAdd, S.dragging, S.spaceDragging, S.dropIndex) + boxes).c_str());
+        return 1;
+    }
     else if (op == "dump") {
         std::string out;
         for (const auto& ref : State::workspaceState()->workspaces())
@@ -1742,4 +1797,10 @@ APICALL EXPORT void PLUGIN_EXIT() {
         if (ws)
             ws->setPersistent(false);
     g_kept.clear();
+    // dlclose may keep the library mapped; start clean if it is loaded again
+    g_keepDone    = false;
+    g_keepInitial = 0;
+    g_luaState    = nullptr;
+    g_luaOnChange = LUA_NOREF;
+    g_boundFingers.clear();
 }

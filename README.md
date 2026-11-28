@@ -4,6 +4,8 @@ A Mission Control-style overview for [Hyprland](https://hypr.land): swipe up
 with three or four fingers and the windows of your current space spread out
 side by side, with every space shown as a live thumbnail along the top.
 
+![The overview: windows of the current desktop below a bar of all spaces](docs/overview.jpg)
+
 - **Finger-tracked gesture.** The overview follows your fingers while you
   swipe and settles open or closed when you let go, depending on how far and
   how fast you moved. Swipe down to close.
@@ -19,6 +21,8 @@ side by side, with every space shown as a live thumbnail along the top.
 - **Desktop management.** Add desktops with the **+** button, close them with
   the **×** that appears on a hovered thumbnail, and drag thumbnails to
   reorder them.
+
+![Adding a desktop, dragging it to a new position and closing it](docs/spaces.gif)
 
 Controls while the overview is open:
 
@@ -149,6 +153,15 @@ so their thumbnails stay current.
 - Each window uses a buffer the size of the monitor while the overview is open
   and for 30 seconds afterwards (about 22 MB per window at 2880×1920).
 - Thumbnails have square corners and no shadows.
+
+## Development
+
+Building with `make CXXFLAGS="-O2 -DHYPRSPACES_TEST"` adds
+`hl.plugin.hyprspaces._test(op, ...)`, which drives the overview's own input
+handlers (`move`, `down`, `up`, `key`) and reports its state (`state`). With it,
+pointer interactions can be scripted through `hyprctl eval` in a nested
+Hyprland session, for example one running on a headless output
+(`hyprctl output create headless`). Release builds do not include it.
 
 ## License
 
