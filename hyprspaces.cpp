@@ -48,6 +48,7 @@
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/state/WorkspaceState.hpp>
+#include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
@@ -65,7 +66,7 @@
 #include <linux/input-event-codes.h>
 
 #ifndef HYPRSPACES_VERSION
-#define HYPRSPACES_VERSION "0.1.0"
+#define HYPRSPACES_VERSION "0.2.0"
 #endif
 
 namespace {
@@ -119,6 +120,7 @@ struct SWin {
 struct SSpace {
     PHLWORKSPACEREF ws;
     CBox            box; // logical, monitor-local, unshifted
+    double          x = 0; // animated horizontal position while spaces are reordered
     std::string     label;
 };
 
@@ -154,6 +156,14 @@ struct SState {
     bool                                    pressed = false, dragging = false;
     Vector2D                                pressPos;
     int                                     pressSlot = -1, pressSpace = -1;
+
+    // spaces bar editing: the add button, close buttons and reordering by drag
+    CBox                                    addBox;
+    bool                                    hoverAdd = false, pressAdd = false;
+    int                                     hoverClose = -1, pressClose = -1, closeFor = -1;
+    bool                                    spaceDragging = false;
+    int                                     dropIndex = -1;
+    Vector2D                                grabOffset;
     std::set<uint32_t>                      eatenKeys;
     bool                                    eatButtons = false;
     bool                                    oldDSBlocked = false;
@@ -180,6 +190,15 @@ constexpr int                           RELEASE_MS     = 30000;
 bool                g_profile = false;
 std::vector<double> g_frameDts, g_captureMs;
 int                 g_capturesThisFrame = 0;
+
+// Spaces that stay alive while empty, like macOS desktops (see keep_spaces()).
+std::vector<PHLWORKSPACE> g_kept;
+int                       g_keepInitial = 0;
+bool                      g_keepDone    = false;
+
+// Lua function called after spaces were added, closed or renumbered.
+lua_State* g_luaState = nullptr;
+int        g_luaOnChange = LUA_NOREF;
 
 std::vector<CHyprSignalListener> g_listeners;
 std::vector<size_t>              g_boundFingers;
@@ -298,27 +317,35 @@ void layoutSpaces() {
     const auto list = monitorSpaces(m);
     const double MW = m->m_size.x, MH = m->m_size.y;
     double       th = MH * BAR_THUMB_RATIO, tw = th * MW / MH;
-    const double n  = list.size();
+    const double addW  = th * 0.55;
+    const double avail = MW - 2 * (addW + 2 * BAR_GAP);
+    const double n     = list.size();
     double       total = n * tw + std::max(0.0, n - 1) * BAR_GAP;
-    if (total > MW - 80 && n > 0) {
-        tw    = (MW - 80 - (n - 1) * BAR_GAP) / n;
+    if (total > avail && n > 0) {
+        tw    = (avail - (n - 1) * BAR_GAP) / n;
         th    = tw * MH / MW;
-        total = MW - 80;
+        total = avail;
     }
     const double x0 = (MW - total) / 2;
-    S.spaces.clear();
+    std::vector<SSpace> next;
     int index = 0;
     for (const auto& ws : list) {
         SSpace s;
         s.ws  = ws;
         s.box = {x0 + index * (tw + BAR_GAP), BAR_TOP, tw, th};
+        s.x   = s.box.x;
+        for (const auto& old : S.spaces)
+            if (old.ws.lock() == ws && S.active && S.p > 0)
+                s.x = old.x;
         if (const auto fs = fullscreenWindowOf(ws))
             s.label = prettyName(fs);
         else
             s.label = std::format("Desktop {}", ws->m_id);
-        S.spaces.push_back(s);
+        next.push_back(s);
         ++index;
     }
+    S.spaces   = std::move(next);
+    S.addBox   = {MW - BAR_GAP - addW, BAR_TOP, addW, th};
     S.barBottom = BAR_TOP + th + BAR_LABEL_SPACE;
 }
 
@@ -418,9 +445,14 @@ bool spacesStale() {
     const auto list = monitorSpaces(m);
     if (list.size() != S.spaces.size())
         return true;
-    for (size_t i = 0; i < list.size(); ++i)
+    for (size_t i = 0; i < list.size(); ++i) {
         if (S.spaces[i].ws.lock() != list[i])
             return true;
+        // labels follow ids and full-screen state
+        const auto fs = fullscreenWindowOf(list[i]);
+        if (S.spaces[i].label != (fs ? prettyName(fs) : std::format("Desktop {}", list[i]->m_id)))
+            return true;
+    }
     return false;
 }
 
@@ -619,10 +651,50 @@ double barShift(double e) {
     return -(S.barBottom + 12) * (1 - e);
 }
 
+Vector2D cursorLocal();
+
 CBox spaceBoxShown(int i, double e) {
     auto b = S.spaces[i].box;
+    if (S.spaceDragging && i == S.pressSpace) {
+        const auto c = cursorLocal();
+        return {c.x - S.grabOffset.x, c.y - S.grabOffset.y, b.w, b.h};
+    }
+    b.x = S.spaces[i].x;
     b.y += barShift(e);
     return b;
+}
+
+// Where space `i` sits while another one is dragged to S.dropIndex.
+double spaceGoalX(int i) {
+    if (!S.spaceDragging || S.pressSpace < 0 || S.dropIndex < 0 || i == S.pressSpace)
+        return S.spaces[i].box.x;
+    int pos = i;
+    if (i > S.pressSpace)
+        --pos;
+    if (pos >= S.dropIndex)
+        ++pos;
+    return S.spaces[std::clamp(pos, 0, sc<int>(S.spaces.size()) - 1)].box.x;
+}
+
+constexpr double CLOSE_RADIUS = 12.0;
+
+Vector2D closeCenter(int i, double e) {
+    const auto b = spaceBoxShown(i, e);
+    return {b.x + 4, b.y + 4};
+}
+
+// Whether space `i` offers a close button: the last ordinary desktop stays.
+bool closable(int i) {
+    const auto ws = S.spaces[i].ws.lock();
+    if (!ws)
+        return false;
+    if (isFullscreenSpace(ws))
+        return true;
+    int ordinary = 0;
+    for (const auto& space : S.spaces)
+        if (const auto other = space.ws.lock(); other && !isFullscreenSpace(other))
+            ++ordinary;
+    return ordinary > 1;
 }
 
 CBox slotRect(const SSlot& slot, const PHLWINDOW& w, const PHLMONITOR& m, double e, bool endpointIsTarget, float& alpha) {
@@ -647,20 +719,53 @@ void render(const PHLMONITOR& m) {
         addTex(g_wallpaper->getTexture(), full, 1);
     addRect(full, CHyprColor(0, 0, 0, DIM_ALPHA * e));
 
-    // spaces bar
-    for (size_t i = 0; i < S.spaces.size(); ++i) {
+    // spaces bar; a space being dragged is drawn last, on top
+    const int lifted = S.spaceDragging ? S.pressSpace : -1;
+    auto      drawSpace = [&](int i) {
         const auto ws = S.spaces[i].ws.lock();
         if (!ws)
-            continue;
-        const auto box     = spaceBoxShown(i, e);
+            return;
+        auto       box     = spaceBoxShown(i, e);
         const bool current = ws == target;
-        const bool hovered = sc<int>(i) == S.hoverSpace;
-        if (hovered && S.dragging)
+        const bool hovered = i == S.hoverSpace && !S.spaceDragging;
+        if (i == lifted) {
+            box = scaleAround(box, 1.06);
+            addRect(toPx(CBox{box.x - 3, box.y - 3, box.w + 6, box.h + 6}, sc_), ACCENT.modifyA(ACCENT.a * e), sc<int>(9 * sc_));
+        } else if (hovered && S.dragging)
             addRect(toPx(CBox{box.x - 4, box.y - 4, box.w + 8, box.h + 8}, sc_), ACCENT.modifyA(ACCENT.a * e), sc<int>(10 * sc_));
         else if (current || hovered)
             addRect(toPx(CBox{box.x - 3, box.y - 3, box.w + 6, box.h + 6}, sc_), CHyprColor(1, 1, 1, (current ? 0.9 : 0.45) * e), sc<int>(9 * sc_));
         drawComposite(ws, box, e, m, sc<int>(7 * sc_));
-        drawLabel(S.spaces[i].label, box.middle().x, box.y + box.h + 8, e, m, 11, false);
+        if (i != lifted)
+            drawLabel(S.spaces[i].label, box.middle().x, box.y + box.h + 8, e, m, 11, false);
+    };
+    for (int i = 0; i < sc<int>(S.spaces.size()); ++i)
+        if (i != lifted)
+            drawSpace(i);
+
+    // close button of the hovered space
+    if (S.closeFor >= 0 && S.closeFor < sc<int>(S.spaces.size()) && !S.dragging && !S.spaceDragging && e > 0.98 && closable(S.closeFor)) {
+        const auto c   = closeCenter(S.closeFor, e);
+        const bool hot = S.hoverClose == S.closeFor;
+        addRect(toPx(CBox{c.x - CLOSE_RADIUS, c.y - CLOSE_RADIUS, 2 * CLOSE_RADIUS, 2 * CLOSE_RADIUS}, sc_), hot ? CHyprColor(0.85, 0.25, 0.25, 0.95) : CHyprColor(0.18, 0.18, 0.2, 0.92),
+                sc<int>(CLOSE_RADIUS * sc_));
+        if (const auto tex = textTexture("\u2715", 11, m)) {
+            CBox tb{c.x * sc_ - tex->m_size.x / 2, c.y * sc_ - tex->m_size.y / 2, tex->m_size.x, tex->m_size.y};
+            addTex(tex, tb.round(), 1);
+        }
+    }
+
+    // add button
+    {
+        auto       box = S.addBox;
+        box.y += barShift(e);
+        const bool hot = S.hoverAdd;
+        CHyprColor fill = hot && S.dragging ? ACCENT.modifyA(0.55) : CHyprColor(1, 1, 1, hot ? 0.24 : 0.12);
+        addRect(toPx(box, sc_), fill.modifyA(fill.a * e), sc<int>(9 * sc_));
+        if (const auto tex = textTexture("+", 26, m)) {
+            CBox tb{box.middle().x * sc_ - tex->m_size.x / 2, box.middle().y * sc_ - tex->m_size.y / 2, tex->m_size.x, tex->m_size.y};
+            addTex(tex, tb.round(), e * (hot ? 1.0 : 0.8));
+        }
     }
 
     // windows of the shown space
@@ -704,6 +809,9 @@ void render(const PHLMONITOR& m) {
         const auto box = lerpBox(from, {0, 0, m->m_size.x, m->m_size.y}, 1 - e);
         drawComposite(endpoint, box, 1, m, sc<int>(7 * sc_ * e));
     }
+
+    if (lifted >= 0)
+        drawSpace(lifted);
 
     if (g_topLayers && e < 1)
         addTex(g_topLayers->getTexture(), full, std::pow(1 - e, 2));
@@ -774,7 +882,7 @@ void deactivate() {
     if (g_releaseTimer)
         wl_event_source_timer_update(g_releaseTimer, RELEASE_MS);
     writeProfile();
-    S.tracking = S.animating = S.dragging = S.pressed = S.finishing = false;
+    S.tracking = S.animating = S.dragging = S.spaceDragging = S.pressed = S.finishing = false;
     if (m)
         g_pHyprRenderer->damageMonitor(m);
 }
@@ -875,9 +983,10 @@ void closeTo(const PHLWORKSPACE& ws, const PHLWINDOW& window) {
     trace("closeTo");
     S.endpoint     = ws ? ws : S.returnTo.lock();
     S.focusOnClose = window;
-    S.tracking     = false;
-    S.dragging     = false;
-    S.pressed      = false;
+    S.tracking      = false;
+    S.dragging      = false;
+    S.spaceDragging = false;
+    S.pressed       = false;
     animateTo(0);
 }
 
@@ -902,6 +1011,218 @@ void stepTarget(int step) {
     setTarget(S.spaces[next].ws.lock());
 }
 
+// ------------------------------------------------------------ space editing --
+void notifyLua() {
+    if (!g_luaState || g_luaOnChange == LUA_NOREF)
+        return;
+    lua_rawgeti(g_luaState, LUA_REGISTRYINDEX, g_luaOnChange);
+    if (lua_pcall(g_luaState, 0, 0, 0) != LUA_OK) {
+        Log::logger->log(Log::ERR, "hyprspaces: on_change: {}", lua_tostring(g_luaState, -1));
+        lua_pop(g_luaState, 1);
+    }
+}
+
+bool isKept(const PHLWORKSPACE& ws) {
+    return std::ranges::find(g_kept, ws) != g_kept.end();
+}
+
+void keep(const PHLWORKSPACE& ws) {
+    if (ws && !isKept(ws))
+        g_kept.push_back(ws);
+}
+
+void forget(const PHLWORKSPACE& ws) {
+    std::erase(g_kept, ws);
+    if (ws)
+        ws->setPersistent(false);
+}
+
+bool idTaken(WORKSPACEID id) {
+    return !!State::workspaceState()->query().id(id).run();
+}
+
+WORKSPACEID freeTemporaryID() {
+    WORKSPACEID id = 100001;
+    while (idTaken(id))
+        ++id;
+    return id;
+}
+
+// Rewrite the `exclusive-home-<id>` tags of full-screen windows.
+void retagHomes(const std::map<WORKSPACEID, WORKSPACEID>& moved) {
+    for (const auto& w : Desktop::windowState()->windows()) {
+        if (!w)
+            continue;
+        const auto home = homeTag(w);
+        if (!home)
+            continue;
+        const auto it = moved.find(*home);
+        if (it == moved.end() || it->second == *home)
+            continue;
+        auto& tags = w->m_ruleApplicator->m_tagKeeper;
+        tags.applyTag(std::format("-exclusive-home-{}", *home));
+        tags.applyTag(std::format("+exclusive-home-{}", it->second));
+        w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
+    }
+}
+
+// Give `order[i]` the id `ids[i]`, moving through temporary ids so no two
+// spaces ever share one.
+void renumber(const std::vector<PHLWORKSPACE>& order, const std::vector<WORKSPACEID>& ids) {
+    std::map<WORKSPACEID, WORKSPACEID> moved;
+    std::vector<std::pair<PHLWORKSPACE, WORKSPACEID>> changes;
+    for (size_t i = 0; i < order.size() && i < ids.size(); ++i)
+        if (order[i] && order[i]->m_id != ids[i]) {
+            moved[order[i]->m_id] = ids[i];
+            changes.emplace_back(order[i], ids[i]);
+        }
+    if (changes.empty())
+        return;
+    for (auto& [ws, id] : changes)
+        ws->changeID(freeTemporaryID());
+    for (auto& [ws, id] : changes) {
+        if (idTaken(id)) {
+            Log::logger->log(Log::ERR, "hyprspaces: workspace id {} unexpectedly taken", id);
+            continue;
+        }
+        ws->changeID(id);
+    }
+    retagHomes(moved);
+}
+
+std::vector<PHLWORKSPACE> barOrder() {
+    std::vector<PHLWORKSPACE> out;
+    for (const auto& space : S.spaces)
+        if (const auto ws = space.ws.lock())
+            out.push_back(ws);
+    return out;
+}
+
+std::vector<WORKSPACEID> sortedIDs(const std::vector<PHLWORKSPACE>& list) {
+    std::vector<WORKSPACEID> ids;
+    for (const auto& ws : list)
+        ids.push_back(ws->m_id);
+    std::ranges::sort(ids);
+    return ids;
+}
+
+void spacesChanged() {
+    layoutSpaces();
+    layoutWindows(false);
+    damage();
+    notifyLua();
+}
+
+// Move the space at bar position `from` to position `to`.
+void reorderSpace(int from, int to) {
+    auto order = barOrder();
+    if (from < 0 || to < 0 || from >= sc<int>(order.size()) || to >= sc<int>(order.size()) || from == to)
+        return;
+    const auto ids = sortedIDs(order);
+    const auto ws  = order[from];
+    order.erase(order.begin() + from);
+    order.insert(order.begin() + to, ws);
+    renumber(order, ids);
+    spacesChanged();
+}
+
+// A new empty desktop at the end of the bar, optionally receiving `window`.
+PHLWORKSPACE addSpace(const PHLWINDOW& window) {
+    const auto m = mon();
+    if (!m)
+        return nullptr;
+    WORKSPACEID id = 1;
+    for (const auto& ws : monitorSpaces(m))
+        id = std::max(id, ws->m_id + 1);
+    while (idTaken(id))
+        ++id;
+    const auto ws = State::workspaceState()->create(id, m->m_id);
+    if (!ws)
+        return nullptr;
+    keep(ws);
+    if (window)
+        (void)Config::Actions::moveToWorkspace(ws, true, window);
+    spacesChanged();
+    return ws;
+}
+
+// Close the space at bar position `index`. A full-screen space leaves full
+// screen; a desktop hands its windows to its neighbour and the following
+// desktops move up one number.
+void closeSpace(int index) {
+    const auto m = mon();
+    if (!m || index < 0 || index >= sc<int>(S.spaces.size()) || !closable(index))
+        return;
+    const auto ws = S.spaces[index].ws.lock();
+    if (!ws)
+        return;
+    if (const auto fs = fullscreenWindowOf(ws)) {
+        Fullscreen::controller()->setFullscreenMode(fs, Fullscreen::FSMODE_NONE, Fullscreen::FSMODE_NONE);
+        damage();
+        return;
+    }
+
+    PHLWORKSPACE neighbour;
+    for (int step : {-1, 1}) {
+        for (int i = index + step; i >= 0 && i < sc<int>(S.spaces.size()) && !neighbour; i += step)
+            if (const auto other = S.spaces[i].ws.lock(); other && !isFullscreenSpace(other))
+                neighbour = other;
+        if (neighbour)
+            break;
+    }
+    if (!neighbour)
+        return;
+
+    std::vector<PHLWINDOW> windows;
+    for (const auto& w : Desktop::windowState()->windows())
+        if (w && w->m_isMapped && w->m_workspace == ws)
+            windows.push_back(w);
+    for (const auto& w : windows)
+        (void)Config::Actions::moveToWorkspace(neighbour, true, w);
+    retagHomes({{ws->m_id, neighbour->m_id}});
+
+    if (m->m_activeWorkspace == ws)
+        (void)Config::Actions::changeWorkspace(neighbour);
+    for (auto* ref : {&S.origin, &S.returnTo, &S.endpoint})
+        if (ref->lock() == ws)
+            *ref = neighbour;
+    if (S.target.lock() == ws)
+        setTarget(neighbour);
+
+    auto order = barOrder();
+    auto ids   = sortedIDs(order);
+    std::erase(order, ws);
+    ids.pop_back();
+    forget(ws);
+    ws->changeID(freeTemporaryID());
+    renumber(order, ids);
+    spacesChanged();
+}
+
+// Keep the desktops that exist now alive while empty, and create 1..n.
+void applyKeep() {
+    if (g_keepDone)
+        return;
+    const auto& monitors = State::monitorState()->monitors();
+    if (monitors.empty())
+        return;
+    g_keepDone = true;
+    PHLMONITOR first;
+    for (const auto& m : monitors)
+        if (m && m->m_enabled && (!first || m->m_id < first->m_id))
+            first = m;
+    if (!first)
+        return;
+    for (WORKSPACEID id = 1; id <= g_keepInitial; ++id)
+        if (!idTaken(id))
+            keep(State::workspaceState()->create(id, first->m_id));
+    for (const auto& ref : State::workspaceState()->workspaces()) {
+        const auto ws = ref.lock();
+        if (ws && !ws->inert() && !ws->m_isSpecialWorkspace && ws->m_id > 0 && !isFullscreenSpace(ws))
+            keep(ws);
+    }
+}
+
 // ------------------------------------------------------------------- input --
 Vector2D cursorLocal() {
     const auto m = mon();
@@ -913,10 +1234,22 @@ void hitTest() {
     if (!m)
         return;
     const auto c = cursorLocal();
-    S.hoverSlot = S.hoverSpace = -1;
+    S.hoverSlot = S.hoverSpace = S.hoverClose = -1;
     for (size_t i = 0; i < S.spaces.size(); ++i)
-        if (contains(spaceBoxShown(i, S.p), c))
+        if (!(S.spaceDragging && sc<int>(i) == S.pressSpace) && contains(spaceBoxShown(i, S.p), c))
             S.hoverSpace = i;
+    // the close button pokes out of its thumbnail's corner
+    if (S.closeFor >= 0 && S.closeFor < sc<int>(S.spaces.size()) && !S.spaceDragging && closable(S.closeFor)) {
+        const auto d = c - closeCenter(S.closeFor, S.p);
+        if (std::hypot(d.x, d.y) <= CLOSE_RADIUS + 3) {
+            S.hoverClose = S.closeFor;
+            S.hoverSpace = S.closeFor;
+        }
+    }
+    S.closeFor = S.hoverSpace;
+    auto add   = S.addBox;
+    add.y += barShift(S.p);
+    S.hoverAdd = !S.spaceDragging && contains(add, c);
     for (int i = sc<int>(S.slots.size()) - 1; i >= 0; --i) {
         if (S.dragging && i == S.pressSlot)
             continue;
@@ -966,10 +1299,18 @@ void onMouseMove(Event::SCallbackInfo& info) {
     if (!S.active)
         return;
     info.cancelled = true;
-    if (S.pressed && S.pressSlot >= 0 && !S.dragging) {
+    if (S.pressed && !S.dragging && !S.spaceDragging) {
         const auto d = cursorLocal() - S.pressPos;
-        if (std::hypot(d.x, d.y) > 8)
-            S.dragging = true;
+        if (std::hypot(d.x, d.y) > 8) {
+            if (S.pressSlot >= 0)
+                S.dragging = true;
+            else if (S.pressSpace >= 0 && S.pressSpace < sc<int>(S.spaces.size())) {
+                const auto box   = spaceBoxShown(S.pressSpace, S.p);
+                S.grabOffset     = S.pressPos - Vector2D{box.x, box.y};
+                S.spaceDragging  = true;
+                S.dropIndex      = S.pressSpace;
+            }
+        }
     }
     hitTest();
     S.keySel = -1;
@@ -994,17 +1335,46 @@ void onMouseButton(const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) 
     if (e.state == WL_POINTER_BUTTON_STATE_PRESSED) {
         S.pressed    = true;
         S.pressPos   = cursorLocal();
-        S.pressSlot  = S.hoverSlot;
-        S.pressSpace = S.hoverSlot >= 0 ? -1 : S.hoverSpace;
+        S.pressClose = S.hoverClose;
+        S.pressAdd   = S.hoverAdd;
+        S.pressSlot  = S.pressClose >= 0 || S.pressAdd ? -1 : S.hoverSlot;
+        S.pressSpace = S.pressClose >= 0 || S.pressAdd || S.hoverSlot >= 0 ? -1 : S.hoverSpace;
         return;
     }
     if (!S.pressed)
         return;
     S.pressed = false;
+    if (S.spaceDragging) {
+        const int from = S.pressSpace, to = S.dropIndex;
+        if (from >= 0 && from < sc<int>(S.spaces.size()))
+            S.spaces[from].x = spaceBoxShown(from, S.p).x; // settle from where it was dropped
+        S.spaceDragging = false;
+        reorderSpace(from, to);
+        hitTest();
+        damage();
+        return;
+    }
+    if (S.pressClose >= 0) {
+        if (S.pressClose == S.hoverClose)
+            closeSpace(S.pressClose);
+        hitTest();
+        damage();
+        return;
+    }
+    if (S.pressAdd) {
+        if (S.hoverAdd)
+            addSpace(nullptr);
+        hitTest();
+        damage();
+        return;
+    }
     if (S.dragging) {
         S.dragging = false;
         const auto window = S.pressSlot >= 0 && S.pressSlot < sc<int>(S.slots.size()) ? S.slots[S.pressSlot].window.lock() : nullptr;
-        if (window && S.hoverSpace >= 0) {
+        if (window && S.hoverAdd) {
+            addSpace(window);
+            layoutWindows(false);
+        } else if (window && S.hoverSpace >= 0) {
             const auto ws = S.spaces[S.hoverSpace].ws.lock();
             if (ws && ws != window->m_workspace) {
                 (void)Config::Actions::moveToWorkspace(ws, true, window);
@@ -1019,7 +1389,7 @@ void onMouseButton(const IPointer::SButtonEvent& e, Event::SCallbackInfo& info) 
         closeTo(S.target.lock(), S.slots[S.pressSlot].window.lock());
     } else if (S.pressSpace >= 0 && S.pressSpace == S.hoverSpace) {
         closeTo(S.spaces[S.pressSpace].ws.lock(), nullptr);
-    } else if (S.pressSlot < 0 && S.pressSpace < 0 && S.hoverSlot < 0 && S.hoverSpace < 0) {
+    } else if (S.pressSlot < 0 && S.pressSpace < 0 && S.hoverSlot < 0 && S.hoverSpace < 0 && !S.hoverAdd) {
         closeTo(S.target.lock(), nullptr);
     }
 }
@@ -1078,7 +1448,7 @@ void gestureBegin(eTrackpadGestureDirection direction) {
     S.trackStart = S.p;
     S.trackAcc   = 0;
     S.lastDelta  = 0;
-    S.dragging = S.pressed = false;
+    S.dragging = S.spaceDragging = S.pressed = false;
 }
 
 void gestureUpdate(double dy) {
@@ -1167,6 +1537,13 @@ void onPreRender(const PHLMONITOR& m) {
     const double k = 1 - std::exp(-dt * 16);
     for (auto& slot : S.slots)
         slot.shown = lerpBox(slot.shown, slot.goal, k);
+    if (S.spaceDragging && S.spaces.size() > 1 && S.pressSpace < sc<int>(S.spaces.size())) {
+        const double pitch = S.spaces[1].box.x - S.spaces[0].box.x;
+        const double x     = spaceBoxShown(S.pressSpace, S.p).x;
+        S.dropIndex        = std::clamp(sc<int>(std::lround((x - S.spaces[0].box.x) / pitch)), 0, sc<int>(S.spaces.size()) - 1);
+    }
+    for (int i = 0; i < sc<int>(S.spaces.size()); ++i)
+        S.spaces[i].x = lerp(S.spaces[i].x, spaceGoalX(i), 1 - std::exp(-dt * 18));
     if (!S.tracking && !S.animating && !S.pressed)
         hitTest();
 
@@ -1254,6 +1631,43 @@ int luaProfile(lua_State* L) {
     return 0;
 }
 
+// keep_spaces(n): desktops stay while empty, and 1..n exist from the start.
+int luaKeepSpaces(lua_State* L) {
+    g_keepInitial = std::max<lua_Integer>(0, luaL_optinteger(L, 1, 0));
+    applyKeep();
+    return 0;
+}
+
+// on_change(fn): called after spaces were added, closed or reordered.
+int luaOnChange(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    if (g_luaState && g_luaOnChange != LUA_NOREF)
+        luaL_unref(g_luaState, LUA_REGISTRYINDEX, g_luaOnChange);
+    lua_pushvalue(L, 1);
+    g_luaOnChange = luaL_ref(L, LUA_REGISTRYINDEX);
+    g_luaState    = L;
+    return 0;
+}
+
+#ifdef HYPRSPACES_TEST
+int luaTest(lua_State* L) {
+    const std::string op = luaL_checkstring(L, 1);
+    const int a = luaL_optinteger(L, 2, 0), b = luaL_optinteger(L, 3, 0);
+    if (op == "add") addSpace(nullptr);
+    else if (op == "close") closeSpace(a);
+    else if (op == "reorder") reorderSpace(a, b);
+    else if (op == "drag") { S.pressSpace = a; S.spaceDragging = true; S.dropIndex = b; S.grabOffset = {20, 20}; }
+    else if (op == "dump") {
+        std::string out;
+        for (const auto& ref : State::workspaceState()->workspaces())
+            if (auto ws = ref.lock()) out += std::format("{}{} ", ws->m_id, isKept(ws) ? "k" : "");
+        lua_pushstring(L, out.c_str());
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 int luaActive(lua_State* L) {
     lua_pushboolean(L, S.active);
     return 1;
@@ -1286,12 +1700,25 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         if (S.active && m == mon())
             deactivate();
     }));
-    g_listeners.push_back(ev.config.preReload.listen([] { deactivate(); }));
+    g_listeners.push_back(ev.config.preReload.listen([] {
+        deactivate();
+        // the configuration registers its callback again
+        if (g_luaState && g_luaOnChange != LUA_NOREF)
+            luaL_unref(g_luaState, LUA_REGISTRYINDEX, g_luaOnChange);
+        g_luaState    = nullptr;
+        g_luaOnChange = LUA_NOREF;
+    }));
+    g_listeners.push_back(ev.monitor.added.listen([](PHLMONITOR) { applyKeep(); }));
 
     HyprlandAPI::addLuaFunction(handle, "hyprspaces", "bind", luaBind);
     HyprlandAPI::addLuaFunction(handle, "hyprspaces", "toggle", luaToggle);
     HyprlandAPI::addLuaFunction(handle, "hyprspaces", "active", luaActive);
     HyprlandAPI::addLuaFunction(handle, "hyprspaces", "profile", luaProfile);
+    HyprlandAPI::addLuaFunction(handle, "hyprspaces", "keep_spaces", luaKeepSpaces);
+    HyprlandAPI::addLuaFunction(handle, "hyprspaces", "on_change", luaOnChange);
+#ifdef HYPRSPACES_TEST
+    HyprlandAPI::addLuaFunction(handle, "hyprspaces", "_test", luaTest);
+#endif
     g_releaseTimer  = wl_event_loop_add_timer(g_pCompositor->m_wlEventLoop, releaseCaches, nullptr);
     g_finishTimer   = wl_event_loop_add_timer(g_pCompositor->m_wlEventLoop, finishClose, nullptr);
     g_watchdogTimer = wl_event_loop_add_timer(g_pCompositor->m_wlEventLoop, watchdog, nullptr);
@@ -1311,4 +1738,8 @@ APICALL EXPORT void PLUGIN_EXIT() {
     for (auto fingers : g_boundFingers)
         (void)g_pTrackpadGestures->removeGesture(fingers, TRACKPAD_GESTURE_DIR_VERTICAL, 0, 1, false);
     g_listeners.clear();
+    for (const auto& ws : g_kept)
+        if (ws)
+            ws->setPersistent(false);
+    g_kept.clear();
 }

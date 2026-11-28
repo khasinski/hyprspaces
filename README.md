@@ -16,6 +16,9 @@ side by side, with every space shown as a live thumbnail along the top.
   ordinary desktop behind it (its "home" space, see below). Closing it zooms
   back into the app.
 - **Live thumbnails** that keep updating while the overview is open.
+- **Desktop management.** Add desktops with the **+** button, close them with
+  the **×** that appears on a hovered thumbnail, and drag thumbnails to
+  reorder them.
 
 Controls while the overview is open:
 
@@ -25,6 +28,10 @@ Controls while the overview is open:
 | Click a space thumbnail | Go to that space |
 | Click empty space | Stay on the shown space |
 | Drag a window onto a space thumbnail | Move the window there |
+| Drag a window onto **+** | Move it to a new desktop |
+| Drag a space thumbnail sideways | Reorder spaces |
+| **+** | Add an empty desktop at the end |
+| **×** on a hovered thumbnail | Close the desktop (its windows go to the neighbouring one); on a full-screen space, leave full screen |
 | Three-/four-finger swipe sideways | Show the neighbouring space |
 | Three-/four-finger swipe down, `Esc` | Close and return |
 | Arrow keys, `Enter` | Pick a window and switch to it |
@@ -56,7 +63,7 @@ git clone https://github.com/khasinski/hyprspaces
 cd hyprspaces
 make
 mkdir -p ~/.local/lib/hyprspaces
-cp hyprspaces.so ~/.local/lib/hyprspaces/hyprspaces-0.1.0.so
+cp hyprspaces.so ~/.local/lib/hyprspaces/hyprspaces-0.2.0.so
 ```
 
 When updating, copy each build to a **new file name** and point your config at
@@ -69,12 +76,15 @@ old one first: `hyprctl plugin unload <old path>`.
 In `hyprland.lua`:
 
 ```lua
-hl.plugin.load(os.getenv("HOME") .. "/.local/lib/hyprspaces/hyprspaces-0.1.0.so")
+hl.plugin.load(os.getenv("HOME") .. "/.local/lib/hyprspaces/hyprspaces-0.2.0.so")
 
 -- Vertical three- and four-finger swipes open and close the overview.
 for _, fingers in ipairs({3, 4}) do
   hl.plugin.hyprspaces.bind(fingers)
 end
+
+-- Desktops stay while empty, as on macOS; 1-5 exist from the start.
+hl.plugin.hyprspaces.keep_spaces(5)
 
 -- Optional: a key binding (pick a free combination).
 hl.bind("SUPER + TAB", function() hl.plugin.hyprspaces.toggle() end)
@@ -93,6 +103,21 @@ The Lua API:
 | `hl.plugin.hyprspaces.toggle()` | Open or close the overview |
 | `hl.plugin.hyprspaces.active()` | Whether the overview is showing |
 | `hl.plugin.hyprspaces.profile(on)` | Write frame timings to `$XDG_RUNTIME_DIR/hyprspaces-profile.txt` |
+| `hl.plugin.hyprspaces.keep_spaces(n)` | Keep desktops alive while empty and create workspaces 1..n |
+| `hl.plugin.hyprspaces.on_change(fn)` | Call `fn()` after spaces were added, closed or reordered |
+
+### Adding, closing and reordering spaces
+
+Spaces are Hyprland workspaces, numbered in bar order. Reordering and closing
+renumber them so they stay in sequence (closing desktop 3 of 5 makes 4 and 5
+the new 3 and 4); `exclusive-home-<id>` tags are updated to match.
+
+Hyprland removes an empty workspace as soon as you leave it. `keep_spaces()`
+keeps the desktops that exist when it is called, and every desktop added with
+**+**, until you close them. Workspaces created another way (for example by
+switching to an unused number) behave as usual. Use `keep_spaces()` instead of
+`persistent` workspace rules: a rule would bring a closed desktop back on the
+next configuration reload.
 
 Sideways swipes inside the overview follow `gestures:workspace_swipe_invert`,
 so they move in the same direction as your normal workspace swipes.
@@ -124,7 +149,6 @@ so their thumbnails stay current.
 - Each window uses a buffer the size of the monitor while the overview is open
   and for 30 seconds afterwards (about 22 MB per window at 2880×1920).
 - Thumbnails have square corners and no shadows.
-- There is no button for adding a space.
 
 ## License
 
